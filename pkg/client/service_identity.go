@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -71,6 +72,12 @@ type ServiceIdentity struct {
 	cached    string
 	expiresAt time.Time
 
+	// After a failed attempt every caller gets lastErr until retryAt, so an identity-server outage costs one request per
+	// backoff step per process instead of one (plus a bootstrap) per outbound call.
+	lastErr  error
+	retryAt  time.Time
+	failures int
+
 	httpClient *http.Client
 }
 
@@ -120,27 +127,50 @@ func (s *ServiceIdentity) GetToken(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.cached != "" && time.Now().Add(30*time.Second).Before(s.expiresAt) {
+	now := time.Now()
+	if s.cached != "" && now.Add(30*time.Second).Before(s.expiresAt) {
 		return s.cached, nil
+	}
+	if s.lastErr != nil && now.Before(s.retryAt) {
+		// A still-valid token keeps serving while the identity server is down.
+		if s.cached != "" && now.Before(s.expiresAt) {
+			return s.cached, nil
+		}
+		return "", s.lastErr
 	}
 
 	token, expiresIn, err := s.login(ctx)
-	if err != nil {
-		// Account may not exist yet (first run of this service) — bootstrap it.
-		log.Printf("service identity %q: login failed (%v) — bootstrapping account", s.username, err)
+	if err != nil && errors.Is(err, errBadCredentials) {
+		// The account is missing or its password drifted: bootstrap it. Any other failure (network, 5xx) is not the
+		// account's fault, so it only backs off.
+		log.Printf("service identity %q: login refused (%v) — bootstrapping account", s.username, err)
 		if bootErr := s.ensureAccount(ctx); bootErr != nil {
-			return "", fmt.Errorf("service identity %q: bootstrap: %w", s.username, bootErr)
+			return "", s.fail(fmt.Errorf("service identity %q: bootstrap: %w", s.username, bootErr))
 		}
 		token, expiresIn, err = s.login(ctx)
-		if err != nil {
-			return "", fmt.Errorf("service identity %q: login after bootstrap: %w", s.username, err)
-		}
+	}
+	if err != nil {
+		return "", s.fail(fmt.Errorf("service identity %q: login: %w", s.username, err))
 	}
 
+	s.lastErr, s.failures = nil, 0
 	s.cached = token
 	s.expiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second)
 	log.Printf("service identity %q: authenticated ✓ (token valid for %ds)", s.username, expiresIn)
 	return s.cached, nil
+}
+
+var errBadCredentials = errors.New("credentials refused")
+
+// fail records a failed attempt and schedules the next one: 1 s, 2 s, 4 s … up to 60 s.
+func (s *ServiceIdentity) fail(err error) error {
+	s.failures++
+	wait := time.Second << min(s.failures-1, 6)
+	if wait > time.Minute {
+		wait = time.Minute
+	}
+	s.lastErr, s.retryAt = err, time.Now().Add(wait)
+	return err
 }
 
 // login performs a password-grant login as the service user.
@@ -166,6 +196,9 @@ func (s *ServiceIdentity) login(ctx context.Context) (string, int, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+		return "", 0, fmt.Errorf("login returned %s: %w", resp.Status, errBadCredentials)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("login returned %s", resp.Status)
 	}
