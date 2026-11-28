@@ -68,3 +68,54 @@ func TestRefusedCredentialsBootstrapOnce(t *testing.T) {
 		t.Fatalf("the second call is inside the backoff: %d token requests", tokens.Load())
 	}
 }
+
+func TestRenewalUsesTheRefreshTokenNotANewLogin(t *testing.T) {
+	var logins, refreshes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.PostForm.Get("grant_type") {
+		case "password":
+			logins.Add(1)
+		case "refresh_token":
+			if r.PostForm.Get("refresh_token") != "ref" {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			refreshes.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":1,"refresh_token":"ref","refresh_expires_in":1800}`))
+	}))
+	t.Cleanup(srv.Close)
+	s := NewServiceIdentity(ServiceIdentityConfig{ServiceName: "x-service", BaseURL: srv.URL, Realm: "r", ClientID: "api", ClientSecret: "s"}).(*ServiceIdentity)
+
+	for i := 0; i < 3; i++ {
+		if _, err := s.GetToken(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if logins.Load() != 1 || refreshes.Load() != 2 {
+		t.Fatalf("logins %d refreshes %d, want 1 and 2", logins.Load(), refreshes.Load())
+	}
+}
+
+func TestARefusedRefreshFallsBackToOneLogin(t *testing.T) {
+	var logins atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.PostForm.Get("grant_type") == "refresh_token" {
+			http.Error(w, "expired", http.StatusBadRequest)
+			return
+		}
+		logins.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":1,"refresh_token":"ref","refresh_expires_in":1800}`))
+	}))
+	t.Cleanup(srv.Close)
+	s := NewServiceIdentity(ServiceIdentityConfig{ServiceName: "x-service", BaseURL: srv.URL, Realm: "r", ClientID: "api", ClientSecret: "s"}).(*ServiceIdentity)
+	_, _ = s.GetToken(context.Background())
+	if _, err := s.GetToken(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if logins.Load() != 2 {
+		t.Fatalf("logins %d, want 2", logins.Load())
+	}
+}
