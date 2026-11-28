@@ -146,13 +146,24 @@ func (db *gormDB) Connect() {
 	if sqlDB, err := connection.DB(); err != nil {
 		log.Printf("WARNING: failed to get underlying *sql.DB for pool tuning: %v", err)
 	} else {
-		sqlDB.SetMaxOpenConns(envInt("DB_MAX_OPEN_CONNS", 20))
-		sqlDB.SetMaxIdleConns(envInt("DB_MAX_IDLE_CONNS", 5))
-		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetMaxOpenConns(envInt("DB_MAX_OPEN_CONNS", 5))
+		sqlDB.SetMaxIdleConns(envInt("DB_MAX_IDLE_CONNS", 2))
+		sqlDB.SetConnMaxLifetime(envDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute))
+		sqlDB.SetConnMaxIdleTime(envDuration("DB_CONN_MAX_IDLE_TIME", 5*time.Minute))
 	}
 
 	db.engine = connection
 	db.MigrateDB()
+}
+
+// envDuration reads a Go duration ("5m", "30s"); a missing or bad value keeps the default.
+func envDuration(envVar string, def time.Duration) time.Duration {
+	if v := os.Getenv(envVar); v != "" {
+		if parsed, err := time.ParseDuration(v); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return def
 }
 
 func envInt(envVar string, def int) int {
