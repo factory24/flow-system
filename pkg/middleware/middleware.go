@@ -73,6 +73,8 @@ type echoMiddleware struct {
 	oidcMu       sync.Mutex
 	oidcHTTP     *http.Client
 	oidcProvider *oidc.Provider
+	oidcIssuer   string
+	oidcKeys     *limitedKeySet
 	oidcURL      string
 }
 
@@ -174,6 +176,15 @@ func (middleware *echoMiddleware) getOIDCProvider(keycloakURL string) (*oidc.Pro
 		return nil, nil, &ErrOIDCProviderUnavailable{Cause: err}
 	}
 
+	var meta struct {
+		Issuer  string `json:"issuer"`
+		JWKSURL string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&meta); err != nil || meta.JWKSURL == "" {
+		return nil, nil, &ErrOIDCProviderUnavailable{Cause: fmt.Errorf("discovery document without jwks_uri: %v", err)}
+	}
+	middleware.oidcIssuer = meta.Issuer
+	middleware.oidcKeys = newLimitedKeySet(oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), client), meta.JWKSURL))
 	middleware.oidcProvider = provider
 	middleware.oidcURL = keycloakURL
 	return provider, client, nil
@@ -383,13 +394,13 @@ func (middleware *echoMiddleware) IsAuthorizedJWT(next echo.HandlerFunc) echo.Ha
 		defer cancel()
 		c := verifyCtx
 
-		idToken, humanErr := provider.Verifier(&oidc.Config{ClientID: clientID}).Verify(c, accessToken)
+		idToken, humanErr := middleware.verifier(provider, &oidc.Config{ClientID: clientID}).Verify(c, accessToken)
 		if humanErr != nil {
 			// Not a valid human-audience token — re-verify as a service token
 			// (signature/issuer only; service tokens don't carry our clientID
 			// as audience).
 			var serviceErr error
-			idToken, serviceErr = provider.Verifier(&oidc.Config{SkipClientIDCheck: true}).Verify(c, accessToken)
+			idToken, serviceErr = middleware.verifier(provider, &oidc.Config{SkipClientIDCheck: true}).Verify(c, accessToken)
 			if serviceErr != nil {
 				return ctx.JSON(http.StatusUnauthorized, response.NewErrorResponse(humanErr.Error()))
 			}
@@ -462,7 +473,7 @@ func (middleware *echoMiddleware) IsClientAuthenticated(next echo.HandlerFunc) e
 		defer cancel()
 		c := verifyCtx
 
-		verifier := provider.Verifier(&oidc.Config{SkipClientIDCheck: true})
+		verifier := middleware.verifier(provider, &oidc.Config{SkipClientIDCheck: true})
 		token := strings.TrimPrefix(rawAccessToken, "Bearer ")
 		payload, err := verifier.Verify(c, token)
 		if err != nil {
@@ -499,4 +510,13 @@ func (middleware *echoMiddleware) IsClientAuthenticated(next echo.HandlerFunc) e
 		ctx.Set("isSandbox", isSandbox)
 		return next(ctx)
 	}
+}
+
+// verifier checks signature (against the cached, refetch-limited key set), issuer, expiry and, unless skipped, audience; it never
+// calls the identity server per request.
+func (middleware *echoMiddleware) verifier(provider *oidc.Provider, cfg *oidc.Config) *oidc.IDTokenVerifier {
+	if middleware.oidcKeys == nil {
+		return provider.Verifier(cfg)
+	}
+	return oidc.NewVerifier(middleware.oidcIssuer, middleware.oidcKeys, cfg)
 }
