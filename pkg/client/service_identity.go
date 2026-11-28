@@ -71,6 +71,9 @@ type ServiceIdentity struct {
 	mu        sync.Mutex
 	cached    string
 	expiresAt time.Time
+	// refresh renews the same identity-server session; a password login per renewal would open a new session each time.
+	refresh          string
+	refreshExpiresAt time.Time
 
 	// After a failed attempt every caller gets lastErr until retryAt, so an identity-server outage costs one request per
 	// backoff step per process instead of one (plus a bootstrap) per outbound call.
@@ -139,7 +142,15 @@ func (s *ServiceIdentity) GetToken(ctx context.Context) (string, error) {
 		return "", s.lastErr
 	}
 
-	token, expiresIn, err := s.login(ctx)
+	if s.refresh != "" && now.Add(30*time.Second).Before(s.refreshExpiresAt) {
+		if res, err := s.grant(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {s.refresh}}); err == nil {
+			s.keep(res)
+			return s.cached, nil
+		}
+		s.refresh = ""
+	}
+
+	res, err := s.login(ctx)
 	if err != nil && errors.Is(err, errBadCredentials) {
 		// The account is missing or its password drifted: bootstrap it. Any other failure (network, 5xx) is not the
 		// account's fault, so it only backs off.
@@ -147,17 +158,33 @@ func (s *ServiceIdentity) GetToken(ctx context.Context) (string, error) {
 		if bootErr := s.ensureAccount(ctx); bootErr != nil {
 			return "", s.fail(fmt.Errorf("service identity %q: bootstrap: %w", s.username, bootErr))
 		}
-		token, expiresIn, err = s.login(ctx)
+		res, err = s.login(ctx)
 	}
 	if err != nil {
 		return "", s.fail(fmt.Errorf("service identity %q: login: %w", s.username, err))
 	}
-
-	s.lastErr, s.failures = nil, 0
-	s.cached = token
-	s.expiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second)
-	log.Printf("service identity %q: authenticated ✓ (token valid for %ds)", s.username, expiresIn)
+	s.keep(res)
+	log.Printf("service identity %q: authenticated ✓ (token valid for %ds)", s.username, res.ExpiresIn)
 	return s.cached, nil
+}
+
+func (s *ServiceIdentity) keep(res *tokenResponse) {
+	now := time.Now()
+	s.lastErr, s.failures = nil, 0
+	s.cached = res.AccessToken
+	s.expiresAt = now.Add(time.Duration(res.ExpiresIn) * time.Second)
+	s.refresh = res.RefreshToken
+	s.refreshExpiresAt = now.Add(time.Duration(res.RefreshExpiresIn) * time.Second)
+	if res.RefreshExpiresIn == 0 && res.RefreshToken != "" {
+		s.refreshExpiresAt = now.Add(time.Duration(res.ExpiresIn) * time.Second)
+	}
+}
+
+type tokenResponse struct {
+	AccessToken      string `json:"access_token"`
+	ExpiresIn        int    `json:"expires_in"`
+	RefreshToken     string `json:"refresh_token"`
+	RefreshExpiresIn int    `json:"refresh_expires_in"`
 }
 
 var errBadCredentials = errors.New("credentials refused")
@@ -174,43 +201,38 @@ func (s *ServiceIdentity) fail(err error) error {
 }
 
 // login performs a password-grant login as the service user.
-func (s *ServiceIdentity) login(ctx context.Context) (string, int, error) {
-	data := url.Values{}
-	data.Set("grant_type", "password")
+func (s *ServiceIdentity) login(ctx context.Context) (*tokenResponse, error) {
+	return s.grant(ctx, url.Values{"grant_type": {"password"}, "username": {s.username}, "password": {s.password}})
+}
+
+func (s *ServiceIdentity) grant(ctx context.Context, data url.Values) (*tokenResponse, error) {
 	data.Set("client_id", s.cfg.ClientID)
 	if s.cfg.ClientSecret != "" {
 		data.Set("client_secret", s.cfg.ClientSecret)
 	}
-	data.Set("username", s.username)
-	data.Set("password", s.password)
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL(), strings.NewReader(data.Encode()))
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
-		return "", 0, fmt.Errorf("login returned %s: %w", resp.Status, errBadCredentials)
+		return nil, fmt.Errorf("login returned %s: %w", resp.Status, errBadCredentials)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("login returned %s", resp.Status)
+		return nil, fmt.Errorf("login returned %s", resp.Status)
 	}
-
-	var res struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
+	var res tokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	return res.AccessToken, res.ExpiresIn, nil
+	return &res, nil
 }
 
 // ensureAccount creates (or repairs) the service user via the Keycloak admin
