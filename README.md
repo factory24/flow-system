@@ -1,5 +1,10 @@
 # Flow System Core Library
 
+> **Deprecated for new services.** These packages now live in
+> [`github.com/factory24/factory24-go`](https://github.com/factory24/factory24-go) (same package names at the module root;
+> import `github.com/factory24/factory24-go/<pkg>` instead of `github.com/factory24/flow-system/pkg/<pkg>`). This module
+> stays readable and tagged for its existing consumers; new fixes land in factory24-go.
+
 `flow-system` is the foundational library for all Flow microservices. it provides standardized configuration management, database connectivity, response structures, and common utilities to ensure consistency across the distributed architecture.
 
 ## Installation
